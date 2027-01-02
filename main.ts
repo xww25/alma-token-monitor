@@ -1075,7 +1075,8 @@ function ensurePanel() {
       if (!hook) {
         try {
           const fsx = require("fs");
-          const home = String(process.env.HOME || process.env.USERPROFILE || "");
+          let home = String(process.env.HOME || process.env.USERPROFILE || "");
+          if (!home) { try { home = require("os").homedir() || ""; } catch { /* 沙箱不给 os 就算了 */ } }
           const cand = home ? home.replace(/[\\/]$/, "") + "/.config/alma/hooks/cache-anomaly-hook.py" : "";
           if (cand && fsx.existsSync(cand)) hook = cand;
         } catch { /* 沙箱不给 fs 就走显式配置 */ }

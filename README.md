@@ -23,6 +23,8 @@ An Alma plugin that shows **how full your context window is, what it is made of,
 - **Tips** — automatic findings: the largest single tool result, files read repeatedly, commands run repeatedly, low cache hit.
 - **Most expensive prompts** — the overview ranks user prompts by the estimated tokens of the turn that followed them.
 - **Export** — copy a plain-text health report for pasting to an AI or archiving.
+- **Context health score (2.3.0)** — a magpie-style 100-point score computed from four parts: cache hit (90%+ = full 35), lean start (fixed overhead per request ≤5% of window = full 25), pace (median per-request growth ≤1% of window = full 20), reliability (turn errors, 20% = 0 of 20; manual aborts don't count). Each part shows its own number and how it was measured, and a score below 70 offers an optional one-click fix hook.
+- **Fix hook (optional, 2.3.0)** — the fix button runs *your* script; nothing is bundled. Point it at a script with `TM_FIX_HOOK` (plus optional `TM_PYTHON`, `TM_FIX_ARGS`, `TM_FIX_DRY=1` for a dry run); the script receives the thread id via `FIX_THREAD`. If none is configured the button explains this instead of failing silently.
 
 ## Accuracy — what is real and what is estimated
 
@@ -52,6 +54,17 @@ Everything is local: the plugin talks only to the Alma server on `http://127.0.0
 | `token-monitor.compactContext` | Run Alma's native compaction on the current thread |
 
 ## Settings
+
+Environment variables (all optional):
+
+| Var | Meaning |
+|---|---|
+| `TM_FIX_HOOK` | Path to your auto-fix script for the health-score button |
+| `TM_PYTHON` | Interpreter to run it with (default: `python` on PATH) |
+| `TM_FIX_ARGS` | Extra CLI args for the script |
+| `TM_FIX_DRY` | `1` = dry run (button exercises the pipeline without changing anything) |
+| `TM_BRIDGE_METRICS` | URL of a local gateway metrics endpoint (default `http://127.0.0.1:23789/bridge/metrics`) |
+
 
 | Key | Default | Meaning |
 |---|---|---|

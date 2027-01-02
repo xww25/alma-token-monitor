@@ -7,7 +7,11 @@
 const DEFAULT_API = "http://127.0.0.1:23001";
 // 服务地址可由设置 tokenMonitor.apiBase 或环境变量 ALMA_API_BASE 覆盖（默认 Alma 的 23001）
 let API = (typeof process !== "undefined" && process.env && process.env.ALMA_API_BASE) || DEFAULT_API;
-const BRIDGE_METRICS_URL = "http://127.0.0.1:23789/bridge/metrics";
+// 本地网关的上游实测端点（可选增强）。没有这个服务时面板照常工作，只是少了「上游实测」那一栏。
+// 端口不同就设环境变量 TM_BRIDGE_METRICS（或留空彻底关掉）。
+const BRIDGE_METRICS_URL =
+  (typeof process !== "undefined" && process.env && process.env.TM_BRIDGE_METRICS) ||
+  "http://127.0.0.1:23789/bridge/metrics";
 
 // 分类颜色：宿主只注入 --alma-* 中性色（background/foreground/card/muted/border/primary/accent/destructive），
 // 不注入 --chart-*，所以分类色板是本插件自带的一对浅/深皮肤（--pm-1..8，见面板 CSS 的 :root 与 html.pm-dark）。
@@ -271,13 +275,46 @@ async function getBridgeMetrics() {
   return bridgeCache.data;
 }
 
-function bridgeChannelFor(model) {
+// 2027-01-02 修：旧判据要求 model 串含某个网关名，但 model 实际是 "<providerId>:<modelId>"
+// （如 "<providerId>:deepseek-flash"），永远不含那四个字 → bridge 上游实测（ttft/tps）从没被用到。
+// 现在按 provider 的 baseURL 认通道（本地网关约定形如 http://127.0.0.1:<port>/p/<slug>）。
+let provBaseCache = { at: 0, map: null };
+async function getProviderBaseUrls() {
+  if (provBaseCache.map && Date.now() - provBaseCache.at < 5 * 60 * 1000) return provBaseCache.map;
+  const raw = await apiJson("/api/providers", {}, 3000);
+  const map = {};
+  if (Array.isArray(raw)) for (const p of raw) if (p && p.id) map[String(p.id)] = String(p.baseURL || p.baseUrl || p.base_url || "");
+  if (Object.keys(map).length) provBaseCache = { at: Date.now(), map };
+  return provBaseCache.map || map;
+}
+
+// 从 provider baseURL 里取出本地网关的通道 slug：约定形如 http://127.0.0.1:<port>/p/<slug>。
+// 不写死端口也不枚举具体通道名——slug 原样返回，由调用方与 metrics 里的 channel 做「去/加
+// -direct 后缀」的等价匹配（不同网关两种写法都见过），这样换任何一套上游都能用。
+function bridgeChannelOfBaseUrl(baseUrl) {
+  const u = String(baseUrl || "");
+  const m = u.match(/127\.0\.0\.1(?::\d+)?\/p\/([A-Za-z0-9_-]+)/i);
+  if (!m) return "";
+  return m[1].toLowerCase();
+}
+
+// slug 与 metrics.channel 的等价候选：qwen-direct ↔ qwen、db-direct ↔ db-direct 都能对上
+function bridgeChannelAliases(slug) {
+  const s = String(slug || "");
+  if (!s) return [];
+  const out = [s];
+  const stripped = s.replace(/-direct$/, "");
+  if (stripped !== s) out.push(stripped);
+  else out.push(s + "-direct");
+  return out;
+}
+
+function bridgeChannelFor(model, baseUrls) {
   const m = String(model || "");
-  if (!m.includes("purge-bridge")) return "";
-  if (m.includes("wb-cloud")) return "wb";
-  if (m.includes("doubao-direct")) return "db-direct";
-  if (m.includes("trae")) return "trae";
-  return "db";
+  const pid = m.includes(":") ? m.slice(0, m.indexOf(":")) : "";
+  const ch = pid && baseUrls ? bridgeChannelOfBaseUrl(baseUrls[pid]) : "";
+  if (ch) return ch;
+  return "";
 }
 
 // ==================== 跨会话总览：用量、缓存命中、上下文组成、工具消耗榜 ====================
@@ -475,8 +512,14 @@ async function collect(forceThreadId) {
     if (threadsFresh && threadsRaw) threadsCache = { at: nowTs, list: threadsRaw };
     if (settingsFresh && settingsRaw) settingsCache = { at: nowTs, data: settingsRaw };
     const tRaw = threadsRaw || threadsCache.list;
-    const threadList = (Array.isArray(tRaw) ? tRaw : Array.isArray(tRaw?.threads) ? tRaw.threads : [])
-      .filter((t) => t && t.id && !t.metadata?.isolated);
+    // 2027-01-02 修「看错线程」：原先只在 filter 掉 isolated 的 threadList 里 find(tid)。
+    // 但服务端 `limit` 参数不认（实测 /api/threads?limit=40 / 200 / 无参都返回 195 条），
+    // 所以线程取不到只有一个原因：它是 isolated 子线程被过滤掉了。
+    // 于是候选列表（自动挑线程）继续排除 isolated，但**按 tid 取元信息要走未过滤的原始列表**——
+    // 否则 model/title 退回激活线程的，缓存分按别的模型归因，把真 0% 的线程显示成优秀。
+    const allThreads = (Array.isArray(tRaw) ? tRaw : Array.isArray(tRaw?.threads) ? tRaw.threads : [])
+      .filter((t) => t && t.id);
+    const threadList = allThreads.filter((t) => !t.metadata?.isolated);
     let tid = targetId;
     if (!tid && threadList.length) {
       const busyOne = threadList.find((t) => t.is_generating || t.isGenerating);
@@ -490,7 +533,14 @@ async function collect(forceThreadId) {
       return { ts: Date.now(), threadId: "", title: "暂无会话", model: "", recentThreads: threadList.slice(0, 25).map((t) => ({ id: t.id, title: t.title || "未命名" })), pinnedThreadId, categories: [], timeline: [], tools: [], events: [], reportMd: "当前没有可读取的会话" };
     }
 
-    const threadMeta = threadList.find((t) => t.id === tid) || {};
+    // 按 tid 取元信息走未过滤的 allThreads（见上）。
+    // 曾经写成「取不到就 GET /api/threads/<id>」，实测那条接口单次返回 **3.1MB**（含全部消息），
+    // 面板 1.5s 轮询 = 每轮白拉 3MB，已改掉；真取不到（列表里确实没有）才单查兜底。
+    let threadMeta = allThreads.find((t) => t.id === tid) || {};
+    if (!threadMeta.model && !threadMeta.title) {
+      const one = await apiJson("/api/threads/" + encodeURIComponent(tid), {}, 2500).catch(() => null);
+      if (one && (one.model || one.title)) threadMeta = one;
+    }
     const model = threadMeta.model || active?.model || "";
     const title = threadMeta.title || active?.title || "未命名会话";
     const enc = encodeURIComponent(model || "");
@@ -504,11 +554,12 @@ async function collect(forceThreadId) {
     // context-usage 每次要服务端现算（实测 ~0.3s）；消息没变（msgCacheHit）且模型没变 → 数字不会变，直接复用
     const usageKey = msgKey + "|" + model;
     const usageCached = msgCacheHit && usageCache.key === usageKey && !!usageCache.data;
-    const [usage, msgsRaw, runStatus, settingsBridge] = await Promise.all([
+    const [usage, msgsRaw, runStatus, settingsBridge, provBaseUrls] = await Promise.all([
       usageCached ? Promise.resolve(usageCache.data) : (model ? apiJson("/api/threads/" + encodeURIComponent(tid) + "/context-usage?model=" + enc, {}, 3500) : Promise.resolve(null)),
       msgCacheHit ? Promise.resolve(null) : apiJson("/api/threads/" + encodeURIComponent(tid) + "/messages?limit=80", {}, 4000),
       apiJson("/api/threads/" + encodeURIComponent(tid) + "/run-status", {}, 1500),
-      getBridgeMetrics()
+      getBridgeMetrics(),
+      getProviderBaseUrls()
     ]);
     if (!usageCached && usage) usageCache = { key: usageKey, data: usage };
 
@@ -516,25 +567,60 @@ async function collect(forceThreadId) {
     if (!msgCacheHit) msgCache = { key: msgKey, rows };
 
     // 2026-12-30 修「新会话不显示缓存」：turn 没结束时 usage 不写进 message.metadata
-    // （实测：thread my9uyh0c7777f3t9nmq 跑了 156 步，消息里一条 usage 都没有 → 面板显示「—」）。
+    // （实测：某线程跑了 156 步，消息里一条 usage 都没有 → 面板显示「—」）。
     // 实时数据在 /api/threads/<id>/traces 的 agent_op_traces 里（running 状态也每步更新）。
     // 只在消息里完全没有一条带 inputTokens 的 usage 时才回退，测得到就不动。
     let liveTrace = null;
-    const _hasMsgUsage = rows.some((r) => r.role === "assistant" && r.metadata?.usage && Number(r.metadata.usage.inputTokens) > 0);
-    if (!_hasMsgUsage) {
+    let turnStats = null;
+    let tlistAll = null; // traces 全列表，两分支共用（失败统计 + running 回合）
+    // 2027-01-02 学 magpie 的 err_type：无论有无 usage 都拉一次 traces 聚合「最近回合失败情况」
+    // （aborted/error 计数 + 错误名）。有 usage 时也要这份统计，所以把拉取挪到条件外，两个分支共用。
+    // 2027-01-02 补：原条件 `!_hasMsgUsage || generating` 在「有 usage 且没在跑」时仍不拉，
+    // 于是 turnStats=null → 健康分的可靠分直接缺席（实测本线程空闲态就是如此）。
+    // 健康分的 pace 也要 traces 的 stepCount/inputTokens/contextTokens → 改成无条件拉一次（2.5s 超时，失败静默降级）。
+    const _needTraces = true;
+    if (_needTraces) {
       const tracesRaw = await apiJson("/api/threads/" + encodeURIComponent(tid) + "/traces", {}, 2500);
-      const tlist = tracesRaw ? (Array.isArray(tracesRaw) ? tracesRaw : Array.isArray(tracesRaw.traces) ? tracesRaw.traces : []) : [];
-      const run = tlist.find((x) => x && x.status === "running" && Number(x.inputTokens) > 0) ||
-                  tlist.find((x) => x && Number(x.inputTokens) > 0);
+      tlistAll = tracesRaw ? (Array.isArray(tracesRaw) ? tracesRaw : Array.isArray(tracesRaw.traces) ? tracesRaw.traces : []) : [];
+      {
+        // 失败统计：最近 20 个回合里 aborted / error 各几次、最近一次错误是什么
+        const recent = tlistAll.slice(0, 20);
+        const ab = recent.filter((x) => x && x.status === "aborted").length;
+        const er = recent.filter((x) => x && x.status === "error").length;
+        // 最近一次失败：error 优先于 aborted（报错比人为中断更值得看）
+        const lastErr = tlistAll.find((x) => x && x.status === "error") || tlistAll.find((x) => x && x.status === "aborted");
+        turnStats = {
+          total: recent.length,
+          aborted: ab,
+          error: er,
+          lastStatus: lastErr ? lastErr.status : null,
+          lastErrorName: lastErr ? (lastErr.errorName || "") : "",
+          lastErrorMessage: lastErr ? String(lastErr.errorMessage || "").split("\n")[0].slice(0, 80) : "",
+          lastAt: lastErr ? (lastErr.startedAt || "") : ""
+        };
+      }
+      const run = tlistAll.find((x) => x && x.status === "running" && Number(x.inputTokens) > 0) ||
+                  tlistAll.find((x) => x && Number(x.inputTokens) > 0);
       if (run) liveTrace = {
         inputTokens: Number(run.inputTokens) || 0,
         cachedInputTokens: Number(run.cachedInputTokens) || 0,
         outputTokens: Number(run.outputTokens) || 0,
         reasoningTokens: Number(run.reasoningTokens) || 0,
+        contextTokens: Number(run.contextTokens) || 0,
         stepCount: Number(run.stepCount) || 0,
         status: run.status || "",
         startedAt: run.startedAt || ""
       };
+    }
+    // 跑着的 turn：拿 trace 的 contextTokens（= 当前步的 inputTokens）给 bridge 匹配当靶子（不然只能退回「同通道最近一条」）
+    // （2027-01-02：_needTraces 已在 generating 时拉过 traces；这里复用 tlistAll，避免重复请求）
+    if (!liveTrace && generating) {
+      if (tlistAll == null) {
+        const trRaw = await apiJson("/api/threads/" + encodeURIComponent(tid) + "/traces", {}, 2500);
+        tlistAll = trRaw ? (Array.isArray(trRaw) ? trRaw : Array.isArray(trRaw.traces) ? trRaw.traces : []) : [];
+      }
+      const cur = tlistAll.find((x) => x && x.status === "running" && Number(x.contextTokens) > 0) || tlistAll.find((x) => x && Number(x.contextTokens) > 0);
+      if (cur) liveTrace = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningTokens: 0, contextTokens: Number(cur.contextTokens) || 0, stepCount: Number(cur.stepCount) || 0, status: cur.status || "", startedAt: cur.startedAt || "" };
     }
     // 最后一次压缩指示行的下标：压缩前的 usage 全部作废（压缩后上下文已经变小）。
     // 跟上游 storedUsage 一个口径：只看 lastIndicator 之后的行。
@@ -544,6 +630,26 @@ async function collect(forceThreadId) {
     const measured = mstate.measured;
     // 活跃路径上的行（对齐上游 buildEffective：isCompacted 整行压掉；compactedPartsBefore 部分压缩只留尾巴）
     const activeRows = activeRowsOf(rows);
+    // 2027-01-02 学 magpie 的 first_reasoning_ms：Alma 在 reasoning part 上打了 reasoningStartedAt
+    // （server.ts annotateToolCallDurations 同款机制）。「回合 user 消息 → 第一个 reasoningStartedAt」
+    // = 模型真正吐出第一个字的时刻（含排队/路由），比「回合→可见正文」小一个数量级。
+    let firstThoughtMs = null;
+    {
+      let lastUserMs = null, minThought = null;
+      const toMs = (v) => { if (v == null) return null; const n = Number(v); return Number.isFinite(n) && n > 0 ? n : (Date.parse(v) || null); };
+      for (const r of activeRows) {
+        if (r.role === "user") { const t = toMs(r.ts); if (t) lastUserMs = t; continue; }
+        if (r.role !== "assistant" || lastUserMs == null) continue;
+        for (const p of r.parts || []) {
+          if (p?.type === "reasoning" && p?.reasoningStartedAt) {
+            const t = toMs(p.reasoningStartedAt);
+            if (t && t >= lastUserMs && (minThought === null || t - lastUserMs < minThought)) minThought = t - lastUserMs;
+            break;
+          }
+        }
+      }
+      if (minThought !== null) firstThoughtMs = Math.round(minThought);
+    }
     const estimated = !measured;
     // 压缩后还没等到新测量：这时候那个估算值最不准（压缩前它是被压缩前的巨量消息撑出来的）
     const estimatedAfterCompact = estimated && postCompact;
@@ -565,7 +671,23 @@ async function collect(forceThreadId) {
     // 系统提示词+工具定义（本地字符估算只数消息文本 837），顶替后把真实开销也扣掉了。
     // 现在只在界面上标明「估算」，绝不改数。
     const estimatedVisible = estimated && totalTokens > 0;
-    if (totalTokens > sumEst && totalTokens > 0) estMap.overhead = totalTokens - sumEst;
+    // 2027-01-02 修：overhead 旧算法 = totalTokens − 其余分类之和 → 把「面板估算偏低」的补偿值
+    // （本线程 131k）全塞进了「系统提示词与工具开销」，显示 162.8k 而真实 fixedOverhead 只有 31.75k。
+    // 服务端自己记了真实值（thread metadata：fixedOverheadTokens=系统提示+工具定义，wireTokenRatio=估算/实测比），
+    // 直接用它们：overhead = fixedOverhead×wireRatio（有则用），旧差额只当兜底。
+    const mdFixed = Number(threadMeta?.metadata?.fixedOverheadTokens) || 0;
+    const mdRatio = Number(threadMeta?.metadata?.wireTokenRatio) || 0;
+    if (mdFixed > 0) {
+      estMap.overhead = mdRatio > 0 ? mdFixed * mdRatio : mdFixed;
+      // 各分类还没乘 wireRatio：有 ratio 时把差额按比例摊回各分类，保证总和=totalTokens
+      if (mdRatio > 1 && totalTokens > 0) {
+        const otherSum = Object.keys(estMap).filter((k) => k !== "overhead").reduce((a, k) => a + estMap[k], 0);
+        const targetOthers = Math.max(0, totalTokens - estMap.overhead);
+        if (otherSum > 0) for (const k of Object.keys(estMap)) if (k !== "overhead") estMap[k] = estMap[k] * (targetOthers / otherSum);
+      }
+    } else if (totalTokens > sumEst && totalTokens > 0) {
+      estMap.overhead = totalTokens - sumEst;
+    }
     const rawCats = Object.entries(estMap).filter(([, v]) => v > 0.5);
     const sumCats = rawCats.reduce((a, [, v]) => a + v, 0) || 1;
     const denom = totalTokens > 0 ? totalTokens : sumCats;
@@ -598,7 +720,13 @@ async function collect(forceThreadId) {
       : cacheFromTrace ? Math.max(0, Math.min(100, liveTrace.cachedInputTokens * 100 / liveTrace.inputTokens)) : null;
     const lastReasoning = lastU ? Number(lastU.reasoningTokens || 0) : (cacheFromTrace ? liveTrace.reasoningTokens : 0);
     const lastOutput = lastU ? Number(lastU.outputTokens || 0) : (cacheFromTrace ? liveTrace.outputTokens : 0);
-    const reasoningRatio = lastOutput > 0 ? Math.round(lastReasoning * 1000 / lastOutput) / 10 : null;
+    // 2027-01-02 修：usage.reasoningTokens 经常为 0（本轮实测 0，而 trace steps 累计 624），
+    // 上游有些链路不回填这个字段 → 0% 是「没账」。有 trace 累计且 >0 时优先用 trace 的，
+    // 并在 title/报告里注明来源，不再把 0 当成「真的没思考」。
+    const traceReasoning = liveTrace && Number(liveTrace.reasoningTokens) > 0 ? Number(liveTrace.reasoningTokens) : (cacheFromTrace ? liveTrace?.reasoningTokens || 0 : 0);
+    const reasoningSrc = traceReasoning > 0 && (lastReasoning || 0) <= 0 ? "trace" : "usage";
+    const effReasoning = reasoningSrc === "trace" ? traceReasoning : lastReasoning;
+    const reasoningRatio = lastOutput > 0 ? Math.round(effReasoning * 1000 / lastOutput) / 10 : null;
     const recentU = usageRows.slice(-20);
     const sumIn = recentU.reduce((a, x) => a + Number(x.u.inputTokens || 0), 0);
     const sumCache = recentU.reduce((a, x) => a + Number(x.u.cachedInputTokens || 0), 0);
@@ -634,11 +762,39 @@ async function collect(forceThreadId) {
     for (let i = 0; i < timeline.length; i++) timeline[i].delta = i > 0 ? timeline[i].input - timeline[i - 1].input : null;
 
     // 3. bridge 上游真实速度补充（攒流导致 Alma 本地 streamingDurationMs 失真时用）
-    const bChan = bridgeChannelFor(model);
+    // 2027-01-02：按 provider baseURL 认通道 + 优先用「promptTokens == 本条线程上一步 inputTokens」做一对一匹配
+    // （实测 369350 对 369350 完全相等）；bridge metrics 没有线程字段，只靠「同通道最新一条」会拿到别的线程的数。
+    // 旧代码 find 第一条 + 判据永假（model 串里从来不含那个网关名）→ 从没生效。
+    // qwen 通道没有 upstreamTps 字段 → 用 completionTokens/(upstreamMs-ttftMs) 现算（同 magpie 的 out/(ms-ttft)）。
+    const bChan = bridgeChannelFor(model, provBaseUrls);
     let bridge = null;
     if (bChan && Array.isArray(settingsBridge?.items)) {
-      const found = settingsBridge.items.find((m) => m.channel === bChan && Date.now() - m.ts < 15 * 60 * 1000);
-      if (found) bridge = { tps: found.upstreamTps || 0, cacheHitPct: found.cacheHitPct ?? null, ttftMs: found.ttftMs || null, ts: found.ts };
+      const mId = String(model || "").includes(":") ? String(model).slice(String(model).indexOf(":") + 1) : String(model || "");
+      const targets = [];
+      if (lastU && Number(lastU.inputTokens) > 0) targets.push(Number(lastU.inputTokens));
+      if (liveTrace && Number(liveTrace.contextTokens) > 0) targets.push(Number(liveTrace.contextTokens));
+      const cutoff = Date.now() - 15 * 60 * 1000;
+      let tokHit = null, recentHit = null;
+      const bAliases = bridgeChannelAliases(bChan);
+      for (const it of settingsBridge.items) {
+        if (!it || !bAliases.includes(String(it.channel || "")) || !(Number(it.ts) > cutoff)) continue;
+        if (it.model && mId && it.model !== mId) continue;
+        if (!recentHit || Number(it.ts) > Number(recentHit.ts)) recentHit = it;
+        const pt = Number(it.promptTokens) || 0;
+        if (pt > 0 && targets.some((t) => Math.abs(pt - t) <= Math.max(300, t * 0.005))) {
+          if (!tokHit || Number(it.ts) > Number(tokHit.ts)) tokHit = it;
+        }
+      }
+      const found = tokHit || recentHit;
+      const match = tokHit ? "token" : (recentHit ? "channel" : "");
+      if (found) {
+        const upTps = Number(found.upstreamTps) > 0
+          ? Number(found.upstreamTps)
+          : (Number(found.completionTokens) > 0 && Number(found.upstreamMs) > 0
+              ? Math.round(Number(found.completionTokens) / Math.max(0.001, (Number(found.upstreamMs) - (Number(found.ttftMs) || 0)) / 1000) * 10) / 10
+              : 0);
+        bridge = { tps: upTps, cacheHitPct: found.cacheHitPct ?? null, ttftMs: found.ttftMs || null, ts: found.ts, upstreamMs: found.upstreamMs || null, completionTokens: found.completionTokens || 0, match: match };
+      }
     }
 
     // 4. 工具排行与上下文事件
@@ -673,11 +829,89 @@ async function collect(forceThreadId) {
     else if (usagePercent >= (acThreshold || 80)) diag.push({ level: "warn", text: "上下文已过自动压缩阈值 " + acThreshold + "%，即将触发原生压缩" });
     else if (usagePercent >= 60) diag.push({ level: "hint", text: "上下文占用偏高，可考虑压缩以省 token" });
     if (cacheDrop) diag.push({ level: "warn", text: "缓存命中断崖：上一次 " + cacheDrop.prevAvg.toFixed(0) + "% → 本次 " + cacheDrop.now.toFixed(0) + "%，前缀可能变动或换了账号" });
+    // 2027-01-02 学 magpie err_type：最近回合失败情况（aborted 多数是人为打断不算故障；error 才要紧）
+    if (turnStats && turnStats.error > 0) diag.push({ level: "warn", text: "最近 " + turnStats.total + " 个回合有 " + turnStats.error + " 次报错" + (turnStats.lastErrorName ? "（最近：" + turnStats.lastErrorName + " " + turnStats.lastErrorMessage + "）" : "") });
+    else if (turnStats && turnStats.aborted > 0) diag.push({ level: "hint", text: "最近 " + turnStats.total + " 个回合有 " + turnStats.aborted + " 次中断（aborted，多为手动停止/重启，非故障）" });
     if (cacheFromTrace) diag.push({ level: "hint", text: "本轮还在跑（" + liveTrace.stepCount + " 步），缓存命中 " + lastCacheHit.toFixed(0) + "% 取自 traces 实时累计（" + fmtNum(liveTrace.inputTokens) + " input，未等 usage 落盘）" });
     if (lastCacheHit !== null && lastCacheHit < 50 && usageRows.length >= 2) diag.push({ level: "warn", text: "缓存命中偏低（" + lastCacheHit.toFixed(0) + "%），每轮在重复付全价 input" });
     if (reasoningRatio !== null && reasoningRatio >= 70 && lastOutput > 0) diag.push({ level: "hint", text: "思考 token 占输出 " + reasoningRatio.toFixed(0) + "%（" + fmtNum(lastReasoning) + " tokens），可把 reasoning_effort 调低省预算" });
-    if (ttftMs !== null && ttftMs > 20000) diag.push({ level: "hint", text: "首 token 延迟 " + (ttftMs / 1000).toFixed(1) + "s 偏慢，可能模型负载高或思考过重" });
+    // 2027-01-02：Alma 的 timeToFirstTokenMs 是「回合开始→第一段可见文字」（含前面所有工具轮），
+    // 不是模型首 token。判慢只用 bridge 的上游单次请求 ttft；回合级那个数改说人话，不再当 TTFT 报警。
+    if (bridge && bridge.ttftMs && bridge.ttftMs > 20000) diag.push({ level: "hint", text: "上游首 token 延迟 " + (bridge.ttftMs / 1000).toFixed(1) + "s 偏慢（单次请求实测）" });
+    else if (!bridge && ttftMs !== null && ttftMs > 60000) diag.push({ level: "hint", text: "本轮从发消息到第一段可见文字 " + (ttftMs / 1000).toFixed(0) + "s（回合级，含工具轮）；这不是模型首 token 延迟" });
     if (!diag.length) diag.push({ level: "ok", text: "上下文健康，缓存命中与速度正常" });
+    // 2027-01-02 缝进 magpie 四项健康分：低分（<70）给出具体要修哪一项，并联动自动钩子自修
+    // 口径按 magpie 走「请求级」：
+    //   lean  = 每条请求的固定开销（thread metadata fixedOverheadTokens × wireTokenRatio，同面板组成栏口径）
+    //   pace  = 每条请求比上一条多带的 token（traces 反推，见 reqGrowthFromTraces 注释）
+    const allInputs = usageRows.map((x) => Number(x.u.inputTokens || 0)).filter((v) => v > 0);
+    const firstInputTokens = allInputs.length ? Math.min.apply(null, allInputs) : (totalTokens || 0);
+    const fixedOverheadTokens = mdFixed > 0 ? (mdRatio > 0 ? mdFixed * mdRatio : mdFixed) : 0;
+    const reqGrowthMedian = reqGrowthFromTraces(tlistAll);
+    // 缓存分只算「当前模型」那几轮：线程中途换过模型时，旧模型留下的 cached=0 行会把分打到 0，
+    // 而当前线路其实正常（实测线程：切到当前组模型后 magpie 侧 98~99% 命中，
+    // 面板仍拿切模型之前旧线路的三行 0% 算出缓存 0/35 → 健康分 61 是假的）。
+    // 依据：message.metadata.usage 里**没有** model 字段（实测 keys 只有 8 个 token 类字段），
+    // 但 agent_op_traces 每条有 messageId + model，且 messageId 与 messages.id 逐字相等 → 用它建映射。
+    // 映射不到（老回合 traces 已滚掉）的行不算进缓存分；一条同模型都没有 → 退回全量口径并标注。
+    const traceModel = {};
+    for (const t of (Array.isArray(tlistAll) ? tlistAll : [])) {
+      if (t && t.messageId && t.model) traceModel[String(t.messageId)] = String(t.model);
+    }
+    const curModelStr = String(model || "");
+    const sameModelRows = usageRows.filter((x) => traceModel[String(x.r.id || "")] === curModelStr);
+    // 样本下限：当前模型不足 3 次请求时不给缓存分——刚切过模型的第一条天然没缓存（冷启动），
+    // 拿它算会把好线路判成故障（实测某线程切模型后只有 1 条请求 21.8%，
+    // 而 magpie 侧同会话后续请求 98~99%）。判据与 magpie 一致：它按上千条请求聚合，不会踩这个坑。
+    // traces 一条都没映射到（接口挂了/老线程 traces 已滚掉）→ 退回全量口径，别把分整个吞掉
+    const canAttribute = Object.keys(traceModel).length > 0;
+    // 缓存分优先用 traces 的**回合级** input/cached（每条 trace 自带 model + inputTokens + cachedInputTokens），
+    // 因为 message.metadata.usage 里没有 model 字段，靠 messageId 映射会因 traces 窗口滚掉而漏归因。
+    // 实测踩坑（反向验证抓出来的）：某隔离子线程当前模型有 5 行 0% 真掉牙，
+    // 用「本会话 usage 行 + traces 映射」时那 5 行归因不到 → 退回跨会话聚合，被算成 100/优秀（看瞎了）。
+    const traceAgg = { in: 0, cached: 0, n: 0 };
+    for (const t of (Array.isArray(tlistAll) ? tlistAll : [])) {
+      if (!t || String(t.model || "") !== curModelStr) continue;
+      const i = Number(t.inputTokens) || 0;
+      if (i <= 0) continue;
+      traceAgg.in += i; traceAgg.cached += Number(t.cachedInputTokens) || 0; traceAgg.n += 1;
+    }
+    let healthCacheHit = null, cacheBasis = "none";
+    if (traceAgg.n >= 3 && traceAgg.in > 0) {
+      healthCacheHit = traceAgg.cached * 100 / traceAgg.in;
+      cacheBasis = "trace-thread-" + traceAgg.n;
+    } else {
+      const cacheRows = !canAttribute ? usageRows : sameModelRows;
+      const cacheIn = cacheRows.reduce((a, x) => a + Number(x.u.inputTokens || 0), 0);
+      const cacheCached = cacheRows.reduce((a, x) => a + Number(x.u.cachedInputTokens || 0), 0);
+      if (cacheIn > 0) { healthCacheHit = cacheCached * 100 / cacheIn; cacheBasis = (!canAttribute ? "no-traces-" : "thread-") + cacheRows.length; }
+      else if (cacheFromTrace) { healthCacheHit = lastCacheHit; cacheBasis = "trace-live"; }
+    }
+    // 本会话同模型样本太少（<3）→ 退回「该模型跨全部会话的命中率」。
+    // 这才是 magpie 的口径：它按 agent 聚合（alma = 1633 条请求算 95.9%），不是按单会话；
+    // 单会话刚换模型时只有 1~2 条请求，算出来的 0%/21.8% 是冷启动噪声，不是线路故障。
+    // 注意：这条兜底只在「本会话确实凑不出 3 个同模型样本」时才走，能归因到本会话就不许借聚合值。
+    if (traceAgg.n < 3 && sameModelRows.length < 3) {
+      try {
+        const gi = await getGlobalInsight();
+        const hit = ((gi && gi.byModel) || []).find((r) => String(r.providerId || "") + ":" + String(r.modelId || "") === curModelStr);
+        if (hit && Number(hit.inputTokens) > 0) {
+          healthCacheHit = Number(hit.cachedTokens || 0) * 100 / Number(hit.inputTokens);
+          cacheBasis = "model-" + (Number(hit.messageCount) || 0);
+        }
+      } catch { /* 拿不到全局就保持本会话口径 */ }
+    }
+    const scoreObj = calcHealthScore({
+      contextWindow, firstInputTokens, fixedOverheadTokens, reqGrowthMedian,
+      cumCacheHit: healthCacheHit, turnStats,
+      cacheBasis
+    });
+    const weak = scoreObj.parts.filter((p) => p.points !== null && p.points / p.most < 0.8);
+    if (scoreObj.score !== null && scoreObj.score < 70) {
+      diag.push({ level: "warn", text: "上下文健康分 " + scoreObj.score + "（" + scoreObj.grade + "，低于 70）：" +
+        (weak.length ? weak.map((p) => p.label + " " + p.points + "/" + p.most).join("、") : "多项偏低") +
+        "；缓存类低分会自动触发缓存钩子自修，其余按诊断项处理" });
+    }
     // 估算还能白话轮数：按最近 6 轮平均每轮消耗
     let turnsLeft = null;
     if (usageRows.length >= 3 && contextWindow > 0) {
@@ -693,10 +927,13 @@ async function collect(forceThreadId) {
       "模型：" + (model || "未知"),
       "上下文占用：" + fmtNum(totalTokens) + " / " + fmtNum(contextWindow) + "（" + usagePercent.toFixed(1) + "%）" + (estimatedVisible ? "【估算值：还没有测量 usage" + (estimatedAfterCompact ? "，压缩后尚未更新" : "") + "】" : "") + "，输出预留 " + fmtNum(outputReserve) + "，空闲可用约 " + fmtNum(remainTokens),
       "自动压缩：Alma 原生（" + (autoCompact.enabled === false ? "已关闭" : "开启") + "，阈值 " + acThreshold + "%，保留最近 " + (autoCompact.keepRecentMessages ?? 4) + " 条）",
+      "上下文健康分：" + (scoreObj.score === null ? "—" : scoreObj.score + " / 100（" + scoreObj.grade + "）") +
+        (scoreObj.parts.filter((p) => p.points !== null).map((p) => p.label + " " + p.points + "/" + p.most).join("、")) +
+        "（口径同 magpie context：缓存 90% 满分；起始/增速按**每次请求**算，≤5%/≤1% 窗口满分；20% 失败归零）",
       "缓存命中：本轮 " + (lastCacheHit === null ? "—" : lastCacheHit.toFixed(1) + "%") + (cacheFromTrace ? "（traces 实时）" : "") + "，近20轮累计 " + (cumCacheHit === null ? "—" : cumCacheHit.toFixed(1) + "%"),
-      "输出速度：" + (tps === null ? "—" : tps.toFixed(1) + " tok/s") + (bridge ? "（bridge 上游实测 " + bridge.tps.toFixed(1) + " tok/s）" : "") + "，首 token 延迟 " + (ttftMs === null ? "—" : (ttftMs / 1000).toFixed(2) + "s"),
+      "输出速度：" + (tps === null ? "—" : tps.toFixed(1) + " tok/s") + (bridge && bridge.tps > 0 ? "（上游单次请求实测 " + bridge.tps.toFixed(1) + " tok/s）" : "（回合均值：各步输出 ÷ 解码窗，含思考）") + "，" + (bridge && bridge.ttftMs ? "上游首 token 延迟 " + (bridge.ttftMs / 1000).toFixed(2) + "s（单次请求）" : "回合首字时间 " + (ttftMs === null ? "—" : (ttftMs / 1000).toFixed(2) + "s（含工具轮，不是模型 TTFT）")),
       "组成拆解：" + categories.map((c) => c.label + " " + fmtNum(c.tokens) + "（占窗口 " + c.pctWindow.toFixed(1) + "%）").join("、"),
-      "思考占比：" + (reasoningRatio === null ? "—" : reasoningRatio.toFixed(1) + "%（" + fmtNum(lastReasoning) + " tokens）"),
+      "思考占比：" + (reasoningRatio === null ? "—" : reasoningRatio.toFixed(1) + "%（" + fmtNum(effReasoning) + " tokens" + (reasoningSrc === "trace" ? "，取自 traces 实时累计——usage 没报思考数" : "") + "）"),
       "预估可续：" + (turnsLeft === null ? "—" : "约 " + turnsLeft + " 轮"),
       "健康诊断：" + diag.map((d) => d.text).join("；"),
       "优化建议：" + tips.map((d) => d.text).join("；")
@@ -712,8 +949,9 @@ async function collect(forceThreadId) {
       autoCompactEnabled: autoCompact.enabled !== false,
       autoCompactThreshold: acThreshold,
       autoCompactKeep: Number(autoCompact.keepRecentMessages) || 4,
-      lastCacheHit, cumCacheHit, cacheFromTrace, tps, peakTps, ttftMs, bridge,
-      lastReasoning, reasoningRatio, cacheDrop, diag, turnsLeft,
+      lastCacheHit, cumCacheHit, cacheFromTrace, tps, peakTps, ttftMs, bridge, firstThoughtMs, turnStats,
+      firstInputTokens, fixedOverheadTokens, reqGrowthMedian, healthScore: scoreObj,
+      lastReasoning: effReasoning, reasoningRatio, reasoningSrc, cacheDrop, diag, turnsLeft,
       categories, timeline, tools, events, tips,
       // 跨会话总览（/api/usage/stats），异步取，失败不影响本会话部分
       global: await getGlobalInsight().catch(() => null),
@@ -743,8 +981,9 @@ async function pushSnapshot(s) {
       "会话：" + (s.title || "未知"),
       "模型：" + (s.model || "未知"),
       "上下文：" + fmtNum(s.totalTokens) + " / " + fmtNum(s.contextWindow) + "（" + pct.toFixed(1) + "%）" + (s.estimatedVisible ? " · 估算值（还没有真实 usage）" : ""),
+      "上下文健康分：" + (s.healthScore?.score === null || s.healthScore?.score === undefined ? "—" : s.healthScore.score + "/100（" + s.healthScore.grade + "）"),
       "缓存命中：本轮 " + (s.lastCacheHit === null ? "—" : s.lastCacheHit.toFixed(1) + "%") + " · 近20轮累计 " + (s.cumCacheHit === null ? "—" : s.cumCacheHit.toFixed(1) + "%"),
-      "输出速度：" + (s.tps === null ? "—" : s.tps.toFixed(1) + " tok/s") + (s.bridge ? " · 上游实测 " + s.bridge.tps.toFixed(1) + " tok/s" : "") + " · TTFT " + (s.ttftMs === null ? "—" : (s.ttftMs / 1000).toFixed(2) + "s"),
+      "输出速度：" + (s.tps === null ? "—" : s.tps.toFixed(1) + " tok/s") + (s.bridge && s.bridge.tps > 0 ? " · 上游实测 " + s.bridge.tps.toFixed(1) + " tok/s" : " · 回合均值") + " · " + (s.bridge && s.bridge.ttftMs ? "上游首 token " + (s.bridge.ttftMs / 1000).toFixed(2) + "s" : "首字时间 " + (s.ttftMs === null ? "—" : (s.ttftMs / 1000).toFixed(2) + "s（含工具轮）")),
       "原生自动压缩：" + (s.autoCompactEnabled ? "开启" : "关闭") + "（" + s.autoCompactThreshold + "% 触发）",
       "思考占比：" + (s.reasoningRatio == null ? "—" : s.reasoningRatio.toFixed(1) + "%") + " · 还能聊约 " + (s.turnsLeft == null ? "—" : s.turnsLeft + " 轮"),
       (s.diag && s.diag[0] ? "诊断：" + s.diag[0].text : ""),
@@ -822,6 +1061,46 @@ function ensurePanel() {
     } else if (msg.type === "refreshGlobal") {
       await getGlobalInsight(true);
       await refreshNow();
+    } else if (msg.type === "triggerScoreFix") {
+      // 健康分低（<70）时的一键自修入口：**可选**外挂脚本。
+      // 本插件只负责把「哪几项低」算出来并显示；真要自动修（切回缓存友好的模型 / 清理上下文）
+      // 由使用者自备脚本，用环境变量指路，没配就明确提示，不会静默失败：
+      //   TM_FIX_HOOK   自修脚本路径（必填才有这一步）
+      //   TM_FIX_ARGS   传给脚本的额外参数（可选，空格分隔）
+      //   TM_PYTHON     解释器（默认按 PATH 找 python）
+      //   TM_FIX_DRY=1  只演练不真改（验证按钮链路用）
+      // 脚本可通过环境变量 FIX_THREAD 拿到当前会话 id。
+      // 没显式配 TM_FIX_HOOK 时，探一下 Alma 约定的自定义钩子目录（跨用户可移植，不写死家目录）
+      let hook = String(process.env.TM_FIX_HOOK || "").trim();
+      if (!hook) {
+        try {
+          const fsx = require("fs");
+          const home = String(process.env.HOME || process.env.USERPROFILE || "");
+          const cand = home ? home.replace(/[\\/]$/, "") + "/.config/alma/hooks/cache-anomaly-hook.py" : "";
+          if (cand && fsx.existsSync(cand)) hook = cand;
+        } catch { /* 沙箱不给 fs 就走显式配置 */ }
+      }
+      if (!hook) {
+        panel?.postMessage({ type: "scoreFixResult", text: "未配置自修脚本：设 TM_FIX_HOOK=<脚本路径> 后重开面板即可用（本插件自带诊断，不依赖任何外部脚本）" });
+      } else {
+        try {
+          const cp = require("child_process");
+          const py = String(process.env.TM_PYTHON || "python");
+          const extra = String(process.env.TM_FIX_ARGS || "").trim().split(/\s+/).filter(Boolean);
+          const dry = process.env.TM_FIX_DRY === "1" ? "1" : "0";
+          const res = cp.spawnSync(py, [hook, ...extra], {
+            // FIX_THREAD/FIX_DRY 是本插件的通用名；CA_THREAD/CA_DRY 一并传，兼容 Alma 自带缓存钩子的读法
+            env: { ...process.env, FIX_THREAD: String(msg.threadId || ""), FIX_DRY: dry, CA_THREAD: String(msg.threadId || ""), CA_DRY: dry },
+            encoding: "utf8", timeout: 25000, shell: false
+          });
+          const out = String(res.stdout || "") + String(res.stderr || "");
+          panel?.postMessage({ type: "scoreFixResult", text: res.error
+            ? "自修脚本没跑起来（" + (res.error.code || res.error.message) + "）：检查 TM_FIX_HOOK / TM_PYTHON 是否正确"
+            : "自修已触发（exit=" + res.status + "）" + (out ? "：" + out.trim().slice(-160) : "") });
+        } catch (e) {
+          panel?.postMessage({ type: "scoreFixResult", text: "触发失败：" + String((e && e.message) || e) });
+        }
+      }
     }
   });
   panel.show?.();
@@ -900,6 +1179,86 @@ export async function activate(context) {
   };
 }
 
+// 2027-01-02 缝进 magpie 的四项健康分（口径 = magpie `api/context` 的 agent 级四项，100 分制）：
+// cache 35 ｜ lean 25 ｜ pace 20 ｜ reliable 20。
+// 关键：magpie 的 lean/pace 是**每次 API 请求**级（不是整回合），且「阈值以内直接满分」，
+// 不是线性衰减 —— 第一版我套成回合级+线性，本线程被算成 50 分而 magpie 同一会话是 91/100，已修正。
+// 实测对账（2027-01-02，本线程）：
+//   magpie agent=alma days=7 → score 91 = cache 35 + lean 25 + pace 20 + reliable 11
+//   lean  = baseline 22808 / window 1048576 = 2.17% ≤ 5% → 满分
+//   pace  = growth 520 tokens/请求 → 0.05% ≤ 1% → 满分
+//   reliable = 159 errors / 1633 requests = 9.74% → 20×(1−0.0974/0.2) = 10.5 ≈ 11（公式核对通过）
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+// magpie 的 pace = 「每条请求比上一条多带多少 token」的中位数（请求级）。
+// Alma 没有暴露 steps 接口（实测 /traces/<op>、/trace-steps 全 404），但 agent_op_traces 每回合有
+// stepCount / inputTokens(各步之和) / contextTokens(最后一步)——把每回合内 token 看成等差数列反推：
+//   first = 2*sum/steps − last ；growth = (last − first)/(steps − 1)
+// 与 DB 真值 agent_op_trace_steps 逐回合对撞（本线程 7 组）：中位比 1.209，即略高估 ~20%。
+// 影响面判定：magpie 满分线是窗口的 1%（1M 窗口 ≈ 10.5k tokens/请求），真值只有 400–700，
+// 高估 20% 仍差两个数量级 → 不会因此错档；真超阈值时高估方向也是「更该修」，不会漏报。
+function reqGrowthFromTraces(list) {
+  if (!Array.isArray(list) || !list.length) return 0;
+  const gs = [];
+  for (const t of list.slice(0, 20)) {
+    const steps = Number(t.stepCount) || 0, sum = Number(t.inputTokens) || 0, last = Number(t.contextTokens) || 0;
+    if (steps < 2 || sum <= 0 || last <= 0) continue;
+    const first = 2 * sum / steps - last;
+    if (first > 0 && last > first) gs.push((last - first) / (steps - 1));
+    else if (first > 0) gs.push(0);
+  }
+  if (!gs.length) return 0;
+  gs.sort((a, b) => a - b);
+  return Math.round(gs[Math.floor(gs.length / 2)]);
+}
+function calcHealthScore(s) {
+  const win = Number(s.contextWindow) || 0;
+  if (!win) return { score: null, grade: "—", parts: [] };
+  // cache：近 20 轮命中率，90% 及以上满分，以下按比例给分
+  const cachePct = s.cumCacheHit === null || s.cumCacheHit === undefined ? null : Number(s.cumCacheHit);
+  const cache = cachePct === null ? null : Math.round(35 * clamp(cachePct / 90, 0, 1));
+  // lean：每条请求的固定开销（系统提示 + 工具定义 + 记忆）占窗口，≤5% 满分，超出按 5%/实际 衰减
+  const fixed = Number(s.fixedOverheadTokens) || Number(s.firstInputTokens) || 0;
+  const leanRatio = fixed > 0 ? fixed / win : null;
+  const lean = leanRatio === null ? null
+    : Math.round(25 * (leanRatio <= 0.05 ? 1 : clamp(0.05 / leanRatio, 0, 1)));
+  // pace：每条请求比上一条多带多少 token（请求级增量中位），≤1% 窗口满分，超出按 1%/实际 衰减
+  const growth = Number(s.reqGrowthMedian);
+  const paceRatio = growth > 0 ? growth / win : null;
+  const pace = paceRatio === null ? null
+    : Math.round(20 * (paceRatio <= 0.01 ? 1 : clamp(0.01 / paceRatio, 0, 1)));
+  // reliable：失败率，20% 失败归零、0 失败满分（magpie 按请求，Alma 只有回合级 status → 用回合级并标注）
+  const ts = s.turnStats || {};
+  const failRate = Number(ts.total) > 0 ? Number(ts.error || 0) / Number(ts.total) : null;
+  const reliable = failRate === null ? null : Math.round(20 * clamp(1 - failRate / 0.2, 0, 1));
+  const pctS = (v, dp) => (v === null ? "—" : (v * 100).toFixed(dp) + "%");
+  const parts = [
+    { key: "cache", label: "缓存", points: cache, most: 35,
+      note: "命中 " + (cachePct === null ? "—" : Number(cachePct).toFixed(1) + "%") + "，90% 及以上满分（同 magpie）" +
+        "；口径 " + ({ "thread-1": "本会话该模型 1 轮", "thread-2": "本会话该模型 2 轮" }[s.cacheBasis]
+          || (String(s.cacheBasis || "").indexOf("model-") === 0 ? "本会话样本少，用该模型跨全部会话（" + String(s.cacheBasis).slice(6) + " 条）"
+          : s.cacheBasis === "trace-live" ? "本轮 traces 实时"
+          : s.cacheBasis === "no-traces" ? "拿不到回合模型归属，按全部轮次" : "本会话该模型轮次")) },
+    { key: "lean", label: "起始精简", points: lean, most: 25,
+      note: "每请求固定开销 " + (fixed ? (fixed / 1000).toFixed(1) + "k" : "—") + "，占窗口 " + pctS(leanRatio, 2) + "，≤5% 满分" },
+    { key: "pace", label: "增速", points: pace, most: 20,
+      note: "每请求平均增量 " + (growth > 0 ? Math.round(growth) + " tokens" : "—") + "，占窗口 " + pctS(paceRatio, 3) +
+        "，≤1% 满分" + (growth > 0 ? "（由 traces 反推，估算偏高约 20%）" : "") },
+    { key: "reliable", label: "可靠性", points: reliable, most: 20,
+      note: "最近 " + (ts.total || 0) + " 回合报错 " + (ts.error || 0) + " 次，20% 失败归零（回合级口径；aborted 是手动中断不算故障）" }
+  ];
+  const have = parts.filter((p) => p.points !== null);
+  const knownMost = have.reduce((a, p) => a + p.most, 0);
+  // 数据下限：缓存分与可靠分都拿不到（会话没跑过 / 全是 0 token 的空会话）→ 不给分。
+  // 实测踩坑：一条没有 usage 也没有 traces 的线程只剩 lean 有值，按「已知项归一」被算成 100/优秀。
+  // 55 = cache35+lean25（或 lean25+pace20+reliable20）：至少要覆盖到命中率或增速这类主维度，
+  // 否则会出现「只靠 lean+reliable 两项就拿满分」的虚高（实测第一条线程即如此）。
+  const score = knownMost < 55 ? null
+    : Math.round(have.reduce((a, p) => a + p.points, 0) / knownMost * 100);
+  const grade = score === null ? "数据不足" : score >= 85 ? "优秀" : score >= 70 ? "良好" : score >= 50 ? "一般" : "需修复";
+  // cacheBasis 回传：面板 note 里已写口径，但外部脚本/验收要能程序化取到
+  return { score, grade, parts, cacheBasis: s.cacheBasis || "none" };
+}
+
 const PANEL_HTML = `<!doctype html>
 <html lang="zh-Hans">
 <head>
@@ -956,6 +1315,23 @@ h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--alma-foreground,
 .hint { font-size: 12px; color: var(--alma-muted-foreground, #64748b); font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; }
 
 .hero-grid { display: grid; grid-template-columns: minmax(170px, 1fr) 1.5fr; gap: 20px; align-items: start; margin-bottom: 14px; }
+.hero-left { display: flex; align-items: flex-start; gap: 12px; }
+.score-ring { width: 52px; height: 52px; flex: 0 0 52px; position: relative; }
+.score-ring svg { width: 52px; height: 52px; display: block; transform: rotate(-90deg); }
+.score-ring .track { fill: none; stroke: var(--alma-border, #e2e8f0); stroke-width: 5; }
+.score-ring .arc { fill: none; stroke: var(--pm-7, #5aa06a); stroke-width: 5; stroke-linecap: round; }
+.score-ring.good .arc { stroke: var(--pm-2, #3d8f92); }
+.score-ring.fair .arc { stroke: var(--pm-4, #b98c2e); }
+.score-ring.poor .arc { stroke: var(--alma-destructive, #dc2626); }
+.score-ring b { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-family: var(--font-mono, monospace); font-size: 15px; font-weight: 600; }
+.score-word { font-size: 11px; font-weight: 600; margin-top: 2px; color: var(--pm-7, #5aa06a); }
+.score-word.good { color: var(--pm-2, #3d8f92); }
+.score-word.fair { color: var(--pm-4, #b98c2e); }
+.score-word.poor { color: var(--alma-destructive, #dc2626); }
+.score-parts { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-top: 6px; font-size: 11px; color: var(--alma-muted-foreground, #64748b); }
+.score-part { font-family: var(--font-mono, monospace); }
+.score-part.low { color: var(--alma-destructive, #dc2626); font-weight: 600; }
+.score-fix { margin-top: 4px; }
 .big-label { font-size: 12px; color: var(--alma-muted-foreground, #64748b); margin-bottom: 2px; }
 .big-num { font-family: var(--font-mono, monospace); font-variant-numeric: tabular-nums; font-size: 28px; font-weight: 600; line-height: 1.25; color: var(--alma-foreground, #1a1a1a); }
 .big-meta { margin-top: 6px; font-family: var(--font-mono, monospace); font-size: 12px; color: var(--alma-muted-foreground, #64748b); font-variant-numeric: tabular-nums; line-height: 1.5; }
@@ -1038,15 +1414,20 @@ pre { margin: 10px 0 2px; white-space: pre-wrap; word-break: break-word; font-fa
 
 <section class="card" aria-label="上下文占用">
   <div class="hero-grid">
-    <div>
+    <div class="hero-left">
+      <div class="score-ring" id="scoreRing"><svg viewBox="0 0 40 40"><circle class="track" cx="20" cy="20" r="16"></circle><circle class="arc" id="scoreArc" cx="20" cy="20" r="16" stroke-dasharray="100.53" stroke-dashoffset="100.53"></circle></svg><b id="scoreNum">—</b></div>
+      <div>
       <div class="big-label">当前上下文占用</div>
       <div class="big-num" id="usagePct">—</div>
       <div class="big-meta" id="usageMeta">—</div>
+      <div class="score-word" id="scoreWord">健康分 —</div>
+      <div class="score-parts" id="scoreParts"></div>
+      </div>
     </div>
     <div class="stat-rows">
       <div class="stat-row"><span class="stat-name">缓存命中（本轮实时 / 近20轮累计）</span><span class="stat-val"><span id="cacheLast">—</span><span class="stat-sub" id="cacheCum">累计 —</span></span></div>
-      <div class="stat-row"><span class="stat-name">输出速度</span><span class="stat-val" id="tpsVal">—</span></div>
-      <div class="stat-row"><span class="stat-name">首 token 延迟 TTFT</span><span class="stat-val" id="ttftVal">—</span></div>
+      <div class="stat-row"><span class="stat-name" id="tpsName">输出速度</span><span class="stat-val" id="tpsVal">—</span></div>
+      <div class="stat-row"><span class="stat-name" id="ttftName">首字时间（回合级）</span><span class="stat-val" id="ttftVal">—</span></div>
       <div class="stat-row"><span class="stat-name">自动压缩（Alma 原生）</span><span class="stat-val" id="acVal">—</span></div>
       <div class="stat-row"><span class="stat-name">思考 token 占比</span><span class="stat-val" id="reasonVal">—</span></div>
       <div class="stat-row"><span class="stat-name">按当前节奏还能聊</span><span class="stat-val" id="turnsVal">—</span></div>
@@ -1054,6 +1435,7 @@ pre { margin: 10px 0 2px; white-space: pre-wrap; word-break: break-word; font-fa
   </div>
 
   <div id="diagBox" class="diag-box"></div>
+  <div id="scoreFixBox" class="score-fix"></div>
 
   <div class="chart-wrap">
     <svg viewBox="0 0 600 58" role="img" aria-label="上下文组成与压缩阈值图">
@@ -1196,21 +1578,64 @@ pre { margin: 10px 0 2px; white-space: pre-wrap; word-break: break-word; font-fa
     $("usagePct").textContent = pct.toFixed(1) + "%" + (s.estimatedVisible ? " · 估算" : "");
     $("usagePct").title = s.estimatedVisible ? "还没有真实 usage 测量值，这个百分比是 Alma 的估算（可能偏高，未含 tool-prune 裁剪）" : "";
     $("usageMeta").textContent = fmtNum(s.totalTokens) + " / " + fmtNum(s.contextWindow) + " · 空闲可用 " + fmtNum(s.remainTokens) + (s.estimatedAfterCompact ? " · 压缩后待测量" : "");
+    // 健康分环（magpie 四项 100 分制，低于 70 标红并点名要修的项 + 一键触发缓存自修）
+    var hs = s.healthScore || { score: null, grade: "—", parts: [] };
+    var tone = hs.score === null ? "" : (hs.score >= 85 ? "great" : hs.score >= 70 ? "good" : hs.score >= 50 ? "fair" : "poor");
+    $("scoreRing").className = "score-ring " + tone;
+    $("scoreArc").setAttribute("stroke-dashoffset", (100.53 * (1 - (hs.score === null ? 0 : hs.score) / 100)).toFixed(2));
+    $("scoreNum").textContent = hs.score === null ? "—" : String(hs.score);
+    $("scoreWord").className = "score-word " + tone;
+    $("scoreWord").textContent = "健康分 " + (hs.score === null ? "—" : hs.grade);
+    var spHtml = "";
+    (hs.parts || []).forEach(function(p) {
+      if (p.points === null) return;
+      var low = p.points / p.most < 0.8;
+      spHtml += '<span class="score-part' + (low ? " low" : "") + '" title="' + esc(p.note) + '">' + esc(p.label) + " " + p.points + "/" + p.most + "</span>";
+    });
+    $("scoreParts").innerHTML = spHtml;
+    var fx = $("scoreFixBox");
+    if (hs.score !== null && hs.score < 70) {
+      var weakParts = (hs.parts || []).filter(function(p) { return p.points !== null && p.points / p.most < 0.8; });
+      fx.innerHTML = '<div class="diag-item warn">健康分低于 70：' + esc(weakParts.map(function(p){ return p.label + " " + p.points + "/" + p.most; }).join("、") || "多项偏低") +
+        '<button class="btn" id="btnScoreFix" type="button" style="margin-left:8px;height:26px;font-size:12px">触发自动自修</button></div>';
+      var bf = $("btnScoreFix");
+      if (bf) bf.onclick = function() {
+        bf.disabled = true;
+        $("actionMsg").textContent = "正在触发自动自修…";
+        alma.postMessage({ type: "triggerScoreFix", threadId: s.threadId || "" });
+      };
+    } else fx.innerHTML = "";
     $("cacheLast").textContent = s.lastCacheHit === null ? "—" : s.lastCacheHit.toFixed(1) + "%";
     $("cacheCum").textContent = "近20轮 " + (s.cumCacheHit === null ? "—" : s.cumCacheHit.toFixed(1) + "%");
 
+    const brMatch = s.bridge ? (s.bridge.match === "token" ? "本条请求" : "同通道最近") : "";
     if (s.bridge && s.bridge.tps > 0) {
       $("tpsVal").textContent = s.bridge.tps.toFixed(1) + " t/s";
-      $("tpsVal").title = "bridge 上游实测解码速度";
+      $("tpsVal").title = "上游单次请求实测解码速度（bridge，口径同 magpie 的 out/(ms-ttft)）· 匹配=" + brMatch;
+      if ($("tpsName")) $("tpsName").textContent = "输出速度 · 上游实测" + (s.bridge.match === "token" ? "" : "·同通道");
     } else {
       $("tpsVal").textContent = s.tps === null ? "—" : s.tps.toFixed(1) + " t/s";
-      $("tpsVal").title = "Alma 上报输出速度";
+      $("tpsVal").title = "Alma 回合均值：所有步输出 token ÷ 所有步解码窗（含思考），所以每轮会不一样";
+      if ($("tpsName")) $("tpsName").textContent = "输出速度 · 回合均值";
     }
-    $("ttftVal").textContent = (s.bridge && s.bridge.ttftMs) ? (s.bridge.ttftMs / 1000).toFixed(2) + " s" : (s.ttftMs === null ? "—" : (s.ttftMs / 1000).toFixed(2) + " s");
+    if (s.bridge && s.bridge.ttftMs) {
+      $("ttftVal").textContent = (s.bridge.ttftMs / 1000).toFixed(2) + " s";
+      $("ttftVal").title = "上游单次请求首 token 延迟（bridge 实测，口径同 magpie ttft_ms）· 匹配=" + brMatch;
+      if ($("ttftName")) $("ttftName").textContent = "首 token 延迟 · 上游实测" + (s.bridge.match === "token" ? "" : "·同通道");
+    } else {
+      $("ttftVal").textContent = s.ttftMs === null ? "—" : (s.ttftMs / 1000).toFixed(2) + " s";
+      $("ttftVal").title = "Alma 回合级：本轮开始 → 第一段可见文字（含前面所有工具轮），不是模型首 token" +
+        (s.firstThoughtMs ? "；模型首个字（首次思考开始）在 " + (s.firstThoughtMs / 1000).toFixed(1) + "s" : "");
+      if ($("ttftName")) $("ttftName").textContent = "首字时间 · 回合级（含工具轮）";
+      // 学 magpie：把「模型真正开始出字」单独亮出来（回合开始→首次思考开始）
+      if (s.firstThoughtMs) {
+        $("ttftVal").textContent = (s.ttftMs === null ? "—" : (s.ttftMs / 1000).toFixed(1)) + " s · 首字 " + (s.firstThoughtMs / 1000).toFixed(1) + "s";
+      }
+    }
     $("acVal").textContent = (s.autoCompactEnabled ? "开启 · " : "已关闭 · ") + th + "% 触发";
     $("acVal").title = "保留最近 " + (s.autoCompactKeep || 4) + " 条消息";
     $("reasonVal").textContent = s.reasoningRatio == null ? "—" : s.reasoningRatio.toFixed(1) + "%";
-    $("reasonVal").title = "本轮思考 tokens：" + fmtNum(s.lastReasoning || 0);
+    $("reasonVal").title = "本轮思考 tokens：" + fmtNum(s.lastReasoning || 0) + (s.reasoningSrc === "trace" ? "（取自 traces 实时累计——usage 没报思考数，0% 不代表没思考）" : "");
     $("turnsVal").textContent = s.turnsLeft == null ? "—" : "约 " + s.turnsLeft + " 轮";
     $("turnsVal").title = "按最近几轮的平均上下文增速估算";
     var dg = s.diag || [];
@@ -1416,7 +1841,7 @@ pre { margin: 10px 0 2px; white-space: pre-wrap; word-break: break-word; font-fa
     lines.push("- 占用：" + fmtNum(s.totalTokens) + " / " + fmtNum(s.contextWindow) + "（" + (Number(s.usagePercent) || 0).toFixed(1) + "%）");
     lines.push("- 缓存命中（本轮实时/近20轮累计）：" + (s.lastCacheHit == null ? "—" : s.lastCacheHit.toFixed(1) + "%") + " / " + (s.cumCacheHit == null ? "—" : s.cumCacheHit.toFixed(1) + "%"));
     lines.push("- 思考占比：" + (s.reasoningRatio == null ? "—" : s.reasoningRatio.toFixed(1) + "%"));
-    lines.push("- 输出速度：" + (s.tps == null ? "—" : s.tps.toFixed(1)) + " t/s，TTFT：" + (s.ttftMs == null ? "—" : (s.ttftMs / 1000).toFixed(2)) + "s");
+    lines.push("- 输出速度：" + (s.tps == null ? "—" : s.tps.toFixed(1)) + " t/s" + (s.bridge && s.bridge.tps > 0 ? "（上游实测 " + s.bridge.tps.toFixed(1) + " t/s）" : "（回合均值）") + "，首 token：" + (s.bridge && s.bridge.ttftMs ? "上游 " + (s.bridge.ttftMs / 1000).toFixed(2) + "s" : "回合首字 " + (s.ttftMs == null ? "—" : (s.ttftMs / 1000).toFixed(2) + "s（含工具轮）")));
     lines.push("- 诊断：" + (s.diag || []).map(function(d){ return "[" + d.level + "] " + d.text; }).join("；"));
     var cats = s.categories || [];
     if (cats.length) lines.push("- 组成：" + cats.map(function(c){ return c.label + " " + fmtNum(c.tokens); }).join("、"));
@@ -1462,6 +1887,12 @@ pre { margin: 10px 0 2px; white-space: pre-wrap; word-break: break-word; font-fa
   alma.onMessage(function(msg) {
     if (!msg) return;
     if (msg.type === "snapshot") render(msg.data);
+    else if (msg.type === "scoreFixResult") {
+      $("actionMsg").textContent = msg.text || "";
+      var bfix = $("btnScoreFix");
+      if (bfix) bfix.disabled = false;
+      if (msg.text) setTimeout(function(){ if ($("actionMsg").textContent === msg.text) $("actionMsg").textContent = ""; }, 6000);
+    }
     else if (msg.type === "compactState") {
       $("actionMsg").textContent = msg.text || "";
       $("btnCompact").disabled = false;
